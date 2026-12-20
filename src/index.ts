@@ -293,7 +293,8 @@ function buscarCanaisParaJogo(jogo: Match, jogosUOL: Match[], jogosFutebolNaTV: 
     }
   }
 
-  return semGloboplay(Array.from(canais));
+  // de novo no total: dedupe pela chave entre fontes (ex.: "Canal X" numa, "CANAL X" noutra)
+  return semGloboplay(prepareChannelName(Array.from(canais)));
 }
 
 function buscarDestaqueParaJogo(jogo: Match, jogosUOL: Match[]): boolean {
@@ -318,10 +319,11 @@ async function jogosSomenteTV(diaFormatado: string): Promise<Match[]> {
     getUOLData(diaFormatado, dataApi).catch(() => [] as Match[]),
     ftvCobre ? getFutebolNaTVData(diaFormatado).catch(() => [] as Match[]) : Promise.resolve([] as Match[]),
     getFolhaData(diaFormatado).catch(() => [] as Match[]),
-    getPapoDeBolaData(diaFormatado).catch(() => [] as Match[]),
     getMantosDoFutebolData(diaFormatado).catch(() => [] as Match[]),
     getGoalData(diaFormatado).catch(() => [] as Match[]),
+    getPapoDeBolaData(diaFormatado).catch(() => [] as Match[]), // por último: só fallback, ver abaixo
   ]);
+  const papo = new Set(fontes[fontes.length - 1]);
 
   const unicos: Match[] = [];
   for (const jogo of fontes.flat()) {
@@ -331,6 +333,8 @@ async function jogosSomenteTV(diaFormatado: string): Promise<Match[]> {
         teamsMatchName(normalizeTimeName(u.nomeTimes[1]), normalizeTimeName(jogo.nomeTimes[1])) &&
         horariosCombinam(u.hora, jogo.hora)
     );
+    // Papo de Bola lista as emissoras com direitos da liga, não a do jogo: só entra se nenhuma outra fonte tem o jogo.
+    if (igual && papo.has(jogo)) continue;
     if (igual) {
       igual.canais = Array.from(new Set([...igual.canais, ...jogo.canais]));
       igual.destaque = igual.destaque || jogo.destaque;
@@ -440,7 +444,8 @@ export default async function getJogos(dia: string | null = null): Promise<Match
     console.warn('Erro ao buscar jogos do Mantos do Futebol, continuando sem eles:', err.message);
   }
 
-  // Papo de Bola: hoje até +6 dias, canais na página de cada jogo.
+  // Papo de Bola: só fallback. Sem transmissão definida o site lista as emissoras com direitos da liga
+  // ("Emissoras com direitos da ..."), o que dava ESPN falso; por isso só vale para jogo que nenhuma outra fonte tem.
   let jogosPapo: Match[] = [];
   try {
     jogosPapo = await getPapoDeBolaData(diaFormatado);
@@ -471,7 +476,9 @@ export default async function getJogos(dia: string | null = null): Promise<Match
       const jogo = converterAPIParaMatch(fixture, diaFormatado);
       if (jogo) {
         // Buscar canais nas listas pré-buscadas (baseado em nome dos times e horário)
-        const canais = buscarCanaisParaJogo(jogo, jogosUOL, [...jogosFutebolNaTV, ...jogosFolha, ...jogosPapo, ...jogosMantos, ...jogosGoal]);
+        const outrasFontes = [...jogosFutebolNaTV, ...jogosFolha, ...jogosMantos, ...jogosGoal];
+        const temEmOutraFonte = [...jogosUOL, ...outrasFontes].some((j) => jogoTVCombinaComFixture(jogo, j, jogo.hora));
+        const canais = buscarCanaisParaJogo(jogo, jogosUOL, temEmOutraFonte ? outrasFontes : jogosPapo);
         
         // Filtrar apenas canais Premiere: se tiver Premiere com número, remover Premiere sem número
         const hasPremiereWithNumber = canais.some(c => /^Premiere\s+\d+$/i.test(c));
@@ -515,154 +522,101 @@ function removeAcentos(str: string) {
   return str.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
+/** Chave de comparação: sem acento, maiúscula, sem o que está entre parênteses, só letras/números/+. "SportyNet (TV, YouTube)" -> "SPORTYNET". */
+const chaveCanal = (c: string) => removeAcentos(c).toUpperCase().replace(/\(.*?\)/g, '').replace(/[^A-Z0-9+]/g, '');
+
+/** Chave -> grafia padrão (string[] quando um texto traz vários canais; [] quando o canal é descartado). */
+const CANAIS: Record<string, string | string[]> = {
+  PREMIEREFC: 'Premiere',
+  CAZETV: 'CazéTV',
+  RECORD: 'Record',
+  GLOBO: 'Globo',
+  SBT: 'SBT',
+  HBOMAX: 'HBO Max',
+  SPACE: 'Space',
+  XSPORTS: 'XSports',
+  GETV: 'GE TV',
+  ESPN: 'ESPN',
+  ESPNBRASIL: [], // "ESPN Brasil" é o canal da ESPN no YouTube, não a ESPN da TV: ignorado
+  PRIMEVIDEO: 'Prime Video',
+  AMAZONPRIME: 'Prime Video',
+  SPORTYNET: 'SportyNet',
+  SPORTYNETBRASIL: 'SportyNet',
+  YOUTUBESPORTYNETSPORTYNET: 'SportyNet',
+  NSPORTS: 'NSports',
+  NSSPORTS: 'NSports',
+  METROPOLES: 'Metrópoles',
+  PAULISTAO: 'Paulistão',
+  CANALGOAT: 'Canal GOAT',
+  CANALGOLBR: 'Canal GOL Brasil',
+  CANALGOLBRASIL: 'Canal GOL Brasil',
+  JOVEMPANESPORTES: 'Jovem Pan Esportes',
+  ONEFOOTBALL: 'OneFootball',
+  DAZN: 'DAZN',
+  GLOBOSBTNSPORTS: ['Globo', 'SBT', 'NSports'],
+  GLOBOSBTNSSPORTS: ['Globo', 'SBT', 'NSports'],
+  // canais de YouTube sem relevância
+  ENERGIA97FM: [],
+  ULISSESTV: [],
+};
+
 function prepareChannelName(channels: string[]): string[] {
-  let processed: string[] = [];
-  
+  const processed: string[] = [];
+
   channels.forEach(channel => {
     if (!channel || typeof channel !== 'string') {
       return;
     }
-    
-    let processedChannel = channel.trim();
+
+    const processedChannel = channel.trim();
     const upperChannel = processedChannel.toUpperCase();
-    
-    // 1. Tratar GLOBO com estados: "GLOBO SP, MS, BA SP, MS, BA" -> ["Globo SP", "Globo MS", "Globo BA"]
+
+    // Globo com estados: "GLOBO SP, MS, BA SP, MS, BA" -> ["Globo SP", "Globo MS", "Globo BA"]
     if (upperChannel.includes('GLOBO') && processedChannel.includes(',')) {
-      // Extrair estados (siglas de 2 letras maiúsculas)
       const estadosMatch = processedChannel.match(/\b([A-Z]{2})\b/g);
       if (estadosMatch && estadosMatch.length > 0) {
-        const estadosUnicos = [...new Set(estadosMatch)];
-        estadosUnicos.forEach(estado => {
-          processed.push(`Globo ${estado}`);
-        });
-        return; // Já processou, não adicionar o original
+        [...new Set(estadosMatch)].forEach(estado => processed.push(`Globo ${estado}`));
+        return;
       }
     }
-    
-    // 2. PREMIERE FC -> Premiere
-    if (upperChannel === 'PREMIERE FC') {
-      processed.push('Premiere');
-      return;
-    }
-    if (upperChannel === 'CAZÉ TV') {
-      processed.push('CazéTV');
-      return;
-    }
-    if (upperChannel === 'CAZÉTV') {
-      processed.push('CazéTV');
-      return;
-    }
-    if (upperChannel === 'RECORD') {
-      processed.push('Record');
-      return;
-    }
-    
-    // 3. DISNEY+ PREMIUM -> Disney+
-    if (upperChannel.includes('DISNEY+ PREMIUM')) {
-      processed.push('Disney+');
-      return;
-    }
-    
-    // 4. DISNEY+ -> Disney+ (primeira letra maiúscula)
-    if (upperChannel.includes('DISNEY+')) {
-      processed.push('Disney+');
-      return;
-    }
-    
-    // 5. PREMIERE (qualquer variação) -> Premiere (primeira letra maiúscula)
-    if (upperChannel.includes('PREMIERE')) {
-      const premiere = processedChannel.replace('PREMIERE', 'Premiere');
-      processed.push(premiere);
-      return;
-    }
-    
-    // 6. SPORTV -> SporTV (primeira letra maiúscula)
-    if (upperChannel.includes('SPORTV')) {
-      processed.push('SporTV');
-      return;
-    }
-    
-    // 7. GLOBO (sem estados, só a palavra) -> Globo (primeira letra maiúscula)
-    if (upperChannel === 'GLOBO') {
-      processed.push('Globo');
-      return;
-    }
-    if (upperChannel === 'HBO MAX') {
-      processed.push('HBO Max');
-      return;
-    }
-    
-    if (upperChannel === 'SPACE') {
-      processed.push('Space');
-      return;
-    }
-    
-    if (upperChannel === 'XSPORTS') {
-      processed.push('XSports');
-      return;
-    }
-    
-    if (upperChannel === 'GE TV') {
-      processed.push('GE TV');
-      return;
-    }
-    
-    if (upperChannel === 'ESPN BRASIL') {
-      processed.push('ESPN');
-      return;
-    }
-    
-    if (upperChannel === 'PRIME VIDEO') {
-      processed.push('Prime Video');
-      return;
-    }
-    
-    if (upperChannel === 'AMAZON PRIME') {
-      processed.push('Prime Video');
-      return;
-    }
-    
-    if (upperChannel === 'SPORTYNET' || upperChannel === 'YOUTUBE SPORTYNET SPORTYNET') {
-      processed.push('SportyNet');
-      return;
-    }
-    
-    if (upperChannel === 'SPORTYNET' || upperChannel === 'YOUTUBE SPORTYNET SPORTYNET') {
-      processed.push('SportyNet');
-      return;
-    }
-    
-    if (upperChannel === 'NSSPORTS' || upperChannel === 'NSPORTS') {
-      processed.push('NSports');
-      return;
-    }
-    
-    if (upperChannel === 'GLOBO SBT NSSPORTS' || upperChannel === 'GLOBO SBT NSPORTS') {
-      processed.push('Globo');
-      processed.push('SBT');
-      processed.push('NSports');
-      return;
-    }
-    
-    if (upperChannel === 'METROPOLES' || upperChannel === 'METRÓPOLES') {
-      processed.push('Metrópoles');
-      return;
-    }
-    
-    if (upperChannel === 'PAULISTÃO' || upperChannel === 'PAULISTAO') {
-      processed.push('Paulistão');
+
+    // Transmissão só no YouTube ("ESPN Brasil (YouTube)"): ignorada. "SportyNet (TV, YouTube)" passa, tem TV.
+    if (/\(\s*you\s*tube\s*\)/i.test(processedChannel)) {
       return;
     }
 
-    // Esses canais que são do Youtube, não são relevantes, removemos eles da lista
-    if(upperChannel === 'ENERGIA 97 FM' || upperChannel === 'ULISSES TV') {
+    const chave = chaveCanal(processedChannel);
+    const padrao = CANAIS[chave];
+    if (padrao !== undefined) {
+      processed.push(...(Array.isArray(padrao) ? padrao : [padrao]));
       return;
     }
+
+    if (chave.includes('DISNEY+')) {
+      processed.push('Disney+');
+      return;
+    }
+    // "PREMIERE 2" -> "Premiere 2"
+    if (chave.includes('PREMIERE')) {
+      processed.push(processedChannel.replace(/premiere/i, 'Premiere'));
+      return;
+    }
+    if (chave.includes('SPORTV')) {
+      processed.push('SporTV');
+      return;
+    }
+
     processed.push(processedChannel);
   });
-  
-  // Remover duplicatas
-  return [...new Set(processed)];
+
+  // Remover duplicatas pela chave (canal fora da tabela escrito de dois jeitos vira um só, fica a 1ª grafia)
+  const vistos = new Set<string>();
+  return processed.filter((c) => {
+    const k = chaveCanal(c) || c;
+    if (vistos.has(k)) return false;
+    vistos.add(k);
+    return true;
+  });
 }
 
 function normalizeTimeName(nome: string) {

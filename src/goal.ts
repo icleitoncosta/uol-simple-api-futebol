@@ -39,10 +39,12 @@ export function parseHora(texto: string): string | null {
   return m ? `${m[1].padStart(2, "0")}h${m[2] || "00"}` : null;
 }
 
-/** "ESPN Brasil (YouTube) e Disney+" -> ["ESPN Brasil", "Disney+"] */
+/** "ESPN Brasil (YouTube), SportyNet (TV, YouTube) e Disney+" -> ["SportyNet", "Disney+"] (só YouTube sai) */
 export function parseCanais(texto: string): string[] {
+  // quebra em vírgula/" e " fora de parênteses: "SportyNet (TV, YouTube)" tem vírgula dentro
   const canais = normalizeText(texto)
-    .split(/\s*,\s*|\s+e\s+/i)
+    .split(/\s*,\s*(?![^(]*\))|\s+e\s+(?![^(]*\))/i)
+    .filter((c) => !/\(\s*you\s*tube\s*\)/i.test(c))
     .map((c) => normalizeText(c.replace(/\(.*?\)/g, "")))
     .filter(Boolean);
   return Array.from(new Set(canais));
